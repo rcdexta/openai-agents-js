@@ -5,6 +5,7 @@ import {
   SandboxConfigurationError,
   SandboxProviderError,
   SandboxUnsupportedFeatureError,
+  SandboxWorkspaceReadNotFoundError,
   normalizeSandboxClientCreateArgs,
   type ExposedPortEndpoint,
   type SandboxArchiveLimits,
@@ -18,7 +19,6 @@ import {
 import {
   assertCoreSnapshotUnsupported,
   assertRemoteSandboxSessionStateCanResume,
-  assertResumeRecreateAllowed,
   assertSandboxManifestMetadataSupported,
   closeRemoteSessionOnManifestError,
   cloneManifestWithRoot,
@@ -41,6 +41,13 @@ import {
 // installed in this workspace.
 type AmberSdkModule = {
   AmberClient: new (options: { apiKey: string }) => AmberSdkClient;
+  AmberError: new (...args: never[]) => Error;
+  AmberApiError: new (...args: never[]) => Error & {
+    readonly status: number;
+    readonly code: string;
+    readonly apiMessage: string;
+    readonly retryable: boolean;
+  };
   AmberNotFoundError: new (...args: never[]) => Error;
 };
 
@@ -60,6 +67,7 @@ type AmberSdkCreateOptions = {
 
 type AmberSdkSandbox = {
   readonly id: string;
+  readonly info: { readonly state: string };
   exec(
     cmd: string,
     options?: {
@@ -81,6 +89,10 @@ type AmberSdkExecResult = {
 
 const PROVIDER_NAME = 'AmberSandboxClient';
 const PROVIDER_ID = 'amber';
+
+// Box states that Amber reports for a box that is being removed or no longer
+// runs. Resume treats them like a box that is not found.
+const GONE_BOX_STATES = new Set(['deleting', 'deleted', 'lost']);
 
 // Amber runs commands as the user `agent`, which has no root and cannot create
 // the core default root `/workspace`.
@@ -133,6 +145,7 @@ export class AmberSandboxSession extends RemoteSandboxSessionBase<AmberSandboxSe
   private readonly client: AmberSdkClient;
   private readonly sandbox: AmberSdkSandbox;
   private readonly commandTimeoutMs?: number;
+  private closed = false;
 
   constructor(args: {
     state: AmberSandboxSessionState;
@@ -176,6 +189,9 @@ export class AmberSandboxSession extends RemoteSandboxSessionBase<AmberSandboxSe
   }
 
   async close(): Promise<void> {
+    if (this.closed) {
+      return;
+    }
     await withSandboxSpan(
       'sandbox.stop',
       {
@@ -184,9 +200,8 @@ export class AmberSandboxSession extends RemoteSandboxSessionBase<AmberSandboxSe
       },
       async () => {
         try {
-          await withProviderError(
-            PROVIDER_NAME,
-            PROVIDER_ID,
+          await withAmberProviderError(
+            this.sdk,
             'delete sandbox',
             async () => {
               try {
@@ -201,11 +216,18 @@ export class AmberSandboxSession extends RemoteSandboxSessionBase<AmberSandboxSe
             },
             { boxId: this.state.boxId },
           );
+          this.closed = true;
         } finally {
+          // A closed SDK client still sends requests, so a failed delete can
+          // be retried with another close().
           this.client.close();
         }
       },
     );
+  }
+
+  protected override runningWorkdir(): string {
+    return '/';
   }
 
   protected override async runRemoteCommand(
@@ -236,11 +258,29 @@ export class AmberSandboxSession extends RemoteSandboxSessionBase<AmberSandboxSe
   }
 
   protected override async readRemoteText(path: string): Promise<string> {
-    return new TextDecoder().decode(await this.sandbox.downloadBytes(path));
+    return new TextDecoder().decode(await this.readRemoteFile(path));
   }
 
   protected override async readRemoteFile(path: string): Promise<Uint8Array> {
-    return await this.sandbox.downloadBytes(path);
+    const context = { boxId: this.state.boxId, path };
+    try {
+      return await this.sandbox.downloadBytes(path);
+    } catch (error) {
+      if (isAmberMissingFileError(this.sdk, error)) {
+        throw new SandboxWorkspaceReadNotFoundError(
+          `${PROVIDER_NAME} file not found: ${path}`,
+          { provider: PROVIDER_ID, ...context },
+        );
+      }
+      return await withAmberProviderError(
+        this.sdk,
+        'read file',
+        async () => {
+          throw error;
+        },
+        context,
+      );
+    }
   }
 
   protected override async writeRemoteFile(
@@ -329,9 +369,8 @@ export class AmberSandboxClient implements SandboxClient<
         const client = new sdk.AmberClient({ apiKey });
         let sandbox: AmberSdkSandbox;
         try {
-          sandbox = await withProviderError(
-            PROVIDER_NAME,
-            PROVIDER_ID,
+          sandbox = await withAmberProviderError(
+            sdk,
             'create sandbox',
             async () =>
               await client.create(amberCreateOptions(resolvedOptions)),
@@ -381,8 +420,9 @@ export class AmberSandboxClient implements SandboxClient<
     state: Record<string, unknown>,
   ): Promise<AmberSandboxSessionState> {
     const baseState = await rehydrateRemoteSandboxSessionStateValues(state);
+    // Keep only the shared base state and the box id. Other persisted fields
+    // are untrusted and nothing in this client reads them.
     return {
-      ...state,
       ...baseState,
       boxId: readString(state, 'boxId'),
     };
@@ -394,39 +434,58 @@ export class AmberSandboxClient implements SandboxClient<
   ): Promise<AmberSandboxSession> {
     assertRemoteSandboxSessionStateCanResume(state);
     const resolvedOptions = { ...this.options, ...options.clientOptions };
+    const archiveLimits = resolveCreateArchiveLimits(
+      options.archiveLimits,
+      options.clientOptions?.archiveLimits,
+      this.options.archiveLimits,
+    );
     const apiKey = resolveAmberApiKey(resolvedOptions);
     const sdk = await loadAmberSdk();
     const client = new sdk.AmberClient({ apiKey });
+    let sandbox: AmberSdkSandbox | undefined;
     try {
-      const sandbox = await client.get(state.boxId);
+      sandbox = await withAmberProviderError(
+        sdk,
+        'resume sandbox',
+        async () => {
+          try {
+            const found = await client.get(state.boxId);
+            return GONE_BOX_STATES.has(found.info.state) ? undefined : found;
+          } catch (error) {
+            if (error instanceof sdk.AmberNotFoundError) {
+              return undefined;
+            }
+            throw error;
+          }
+        },
+        { boxId: state.boxId },
+      );
+    } catch (error) {
+      client.close();
+      throw error;
+    }
+    if (sandbox) {
       return new AmberSandboxSession({
         state,
         sdk,
         client,
         sandbox,
         commandTimeoutMs: resolvedOptions.commandTimeoutMs,
-        archiveLimits: this.options.archiveLimits,
+        archiveLimits,
       });
-    } catch (error) {
-      client.close();
-      if (!(error instanceof sdk.AmberNotFoundError)) {
-        assertResumeRecreateAllowed(error, {
-          providerName: PROVIDER_NAME,
-          provider: PROVIDER_ID,
-          details: { boxId: state.boxId },
-        });
-      }
     }
+    client.close();
 
     // The box is gone. Recreate it from the current trusted options, never
     // from options found in persisted state.
-    const session = await this.create(
-      manifestWithMaterializedEnvironmentReferences(
+    const session = await this.create({
+      manifest: manifestWithMaterializedEnvironmentReferences(
         state.manifest,
         state.environment,
       ),
-      options.clientOptions,
-    );
+      options: options.clientOptions,
+      archiveLimits,
+    });
     session.state.manifest = state.manifest;
     return session;
   }
@@ -470,6 +529,55 @@ function amberCreateOptions(
   return createOptions;
 }
 
+// The SDK sanitizes its own error messages, so keep them, but never copy the
+// raw server `data` payload into error details. Report other errors without
+// their details.
+async function withAmberProviderError<T>(
+  sdk: AmberSdkModule,
+  operation: string,
+  fn: () => Promise<T>,
+  context: Record<string, unknown> = {},
+): Promise<T> {
+  try {
+    return await fn();
+  } catch (error) {
+    const sdkError = error instanceof sdk.AmberError;
+    return await withProviderError(
+      PROVIDER_NAME,
+      PROVIDER_ID,
+      operation,
+      async () => {
+        throw sdkError ? withoutAmberErrorData(sdk, error) : error;
+      },
+      context,
+      { redactProviderError: !sdkError },
+    );
+  }
+}
+
+function withoutAmberErrorData(sdk: AmberSdkModule, error: Error): Error {
+  const copy = new Error(error.message);
+  copy.name = error.name;
+  if (error instanceof sdk.AmberApiError) {
+    Object.assign(copy, {
+      status: error.status,
+      code: error.code,
+      retryable: error.retryable,
+    });
+  }
+  return copy;
+}
+
+// Amber reports a copy-out of a missing path as `copy_failed` with the box
+// helper's error text, such as "No such file or directory (os error 2)".
+function isAmberMissingFileError(sdk: AmberSdkModule, error: unknown): boolean {
+  return (
+    error instanceof sdk.AmberApiError &&
+    error.code === 'copy_failed' &&
+    /No such file or directory|\(os error (?:2|20)\)$/u.test(error.apiMessage)
+  );
+}
+
 function resolveManifestRoot(manifest: Manifest): Manifest {
   if (manifest.root === '/workspace') {
     return cloneManifestWithRoot(manifest, DEFAULT_WORKSPACE_ROOT);
@@ -489,10 +597,12 @@ async function loadAmberSdk(): Promise<AmberSdkModule> {
   }
   if (
     typeof sdk.AmberClient !== 'function' ||
+    typeof sdk.AmberError !== 'function' ||
+    typeof sdk.AmberApiError !== 'function' ||
     typeof sdk.AmberNotFoundError !== 'function'
   ) {
     throw new UserError(
-      'The installed `@amber-sandbox/sdk` package does not export AmberClient and AmberNotFoundError.',
+      'The installed `@amber-sandbox/sdk` package does not export AmberClient, AmberError, AmberApiError, and AmberNotFoundError.',
     );
   }
   return sdk as AmberSdkModule;

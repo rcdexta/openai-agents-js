@@ -6,6 +6,7 @@ import {
   SandboxConfigurationError,
   SandboxProviderError,
   SandboxUnsupportedFeatureError,
+  SandboxWorkspaceReadNotFoundError,
 } from '@openai/agents-core/sandbox';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { AmberSandboxClient } from '../../src/sandbox/amber';
@@ -18,12 +19,28 @@ import { makeTarArchive } from './tarFixture';
 // The SDK cannot be installed in this workspace yet, so this in-memory double
 // stands in for the `@amber-sandbox/sdk` module boundary.
 const sdk = vi.hoisted(() => {
+  class AmberError extends Error {}
+  class AmberApiError extends AmberError {
+    readonly retryable = false;
+    constructor(
+      readonly status: number,
+      readonly code: string,
+      readonly apiMessage: string,
+      readonly data: Record<string, unknown> | null = null,
+    ) {
+      super(`[${status} ${code}] ${apiMessage}`);
+    }
+  }
   // The SDK maps HTTP 404 and 410 to AmberNotFoundError. Use 410 here so the
   // tests rely on the error class, not on the shared 404 heuristic.
-  class AmberNotFoundError extends Error {
-    readonly status = 410;
+  class AmberNotFoundError extends AmberApiError {
+    constructor() {
+      super(410, 'gone', 'the box is gone');
+    }
   }
   return {
+    AmberError,
+    AmberApiError,
     AmberNotFoundError,
     clientOptions: [] as unknown[],
     create: vi.fn(),
@@ -37,6 +54,8 @@ const sdk = vi.hoisted(() => {
 });
 
 vi.mock('@amber-sandbox/sdk', () => ({
+  AmberError: sdk.AmberError,
+  AmberApiError: sdk.AmberApiError,
   AmberNotFoundError: sdk.AmberNotFoundError,
   AmberClient: class {
     constructor(options: unknown) {
@@ -52,9 +71,10 @@ const TEST_KEY = 'test-amber-key';
 const ROOT = '/home/agent/workspace';
 const files = new Map<string, Uint8Array>();
 
-function box(id: string) {
+function box(id: string, state = 'running') {
   return {
     id,
+    info: { state },
     exec: sdk.exec,
     uploadBytes: sdk.uploadBytes,
     downloadBytes: sdk.downloadBytes,
@@ -249,6 +269,8 @@ describe('AmberSandboxClient', () => {
     await resumed.execCommand({ cmd: 'ls' });
 
     expect(sdk.clientOptions).toEqual([{ apiKey: 'current-key' }]);
+    expect(resumed.state).not.toHaveProperty('apiKey');
+    expect(resumed.state).not.toHaveProperty('network');
     expect(sdk.get).toHaveBeenCalledExactlyOnceWith('box_created');
     expect(sdk.create).not.toHaveBeenCalled();
     expect(resumed.state.boxId).toBe('box_created');
@@ -274,7 +296,7 @@ describe('AmberSandboxClient', () => {
     const client = new AmberSandboxClient({ apiKey: TEST_KEY, size: 's' });
     sdk.create.mockClear();
     sdk.close.mockClear();
-    sdk.get.mockRejectedValueOnce(new sdk.AmberNotFoundError('gone'));
+    sdk.get.mockRejectedValueOnce(new sdk.AmberNotFoundError());
     sdk.create.mockResolvedValueOnce(box('box_recreated'));
 
     const resumed = await client.resume(
@@ -291,6 +313,48 @@ describe('AmberSandboxClient', () => {
     expect(new TextDecoder().decode(files.get(`${ROOT}/notes.md`))).toBe(
       'saved\n',
     );
+  });
+
+  test.each(['deleting', 'deleted', 'lost'])(
+    'treats a box in state %s as gone on resume',
+    async (boxState) => {
+      const client = new AmberSandboxClient({ apiKey: TEST_KEY });
+      const session = await client.create();
+      const state = await client.deserializeSessionState(
+        await client.serializeSessionState(session.state),
+      );
+      sdk.close.mockClear();
+      sdk.get.mockResolvedValueOnce(box('box_created', boxState));
+      sdk.create.mockResolvedValueOnce(box('box_recreated'));
+
+      const resumed = await client.resume(state);
+
+      expect(resumed.state.boxId).toBe('box_recreated');
+      expect(sdk.close).toHaveBeenCalledOnce();
+    },
+  );
+
+  test('applies resume archive limits on reconnect and on recreate', async () => {
+    const client = new AmberSandboxClient({ apiKey: TEST_KEY });
+    const session = await client.create();
+    const state = await client.deserializeSessionState(
+      await client.serializeSessionState(session.state),
+    );
+    const archive = makeTarArchive([{ name: 'big.txt', content: 'too large' }]);
+    const archiveLimits = { maxExtractedBytes: 1 };
+
+    const reconnected = await client.resume(state, { archiveLimits });
+    sdk.get.mockRejectedValueOnce(new sdk.AmberNotFoundError());
+    sdk.create.mockResolvedValueOnce(box('box_recreated'));
+    const recreated = await client.resume(state, { archiveLimits });
+
+    for (const resumed of [reconnected, recreated]) {
+      await expect(resumed.hydrateWorkspace(archive)).rejects.toThrow(
+        'archive extracted size exceeds limit',
+      );
+    }
+    expect(reconnected.state.boxId).toBe('box_created');
+    expect(recreated.state.boxId).toBe('box_recreated');
   });
 
   test('does not recreate a box after a reconnect error that is not not-found', async () => {
@@ -314,18 +378,88 @@ describe('AmberSandboxClient', () => {
     expect(sdk.create).not.toHaveBeenCalled();
   });
 
-  test('close deletes the box, accepts a box that is already gone, and always closes the client', async () => {
+  test('close deletes the box once and stays retryable after a failed delete', async () => {
     const client = new AmberSandboxClient({ apiKey: TEST_KEY });
     const session = await client.create();
+    sdk.deleteBox.mockRejectedValueOnce(new Error('delete failed: secret-ish'));
+
+    const failed = await session.close().catch((error: unknown) => error);
+    await session.close();
+    await session.close();
+
+    expect(failed).toBeInstanceOf(SandboxProviderError);
+    expect((failed as Error).message).not.toContain('secret-ish');
+    expect(sdk.deleteBox).toHaveBeenCalledTimes(2);
+    expect(sdk.close).toHaveBeenCalledTimes(2);
+  });
+
+  test('close accepts a box that is already gone', async () => {
+    const session = await new AmberSandboxClient({ apiKey: TEST_KEY }).create();
+    sdk.deleteBox.mockRejectedValueOnce(new sdk.AmberNotFoundError());
 
     await session.close();
-    sdk.deleteBox.mockRejectedValueOnce(new sdk.AmberNotFoundError('gone'));
     await session.close();
-    sdk.deleteBox.mockRejectedValueOnce(new Error('delete failed'));
-    await expect(session.close()).rejects.toBeInstanceOf(SandboxProviderError);
 
-    expect(sdk.deleteBox).toHaveBeenCalledTimes(3);
-    expect(sdk.close).toHaveBeenCalledTimes(3);
+    expect(sdk.deleteBox).toHaveBeenCalledOnce();
+  });
+
+  test.each([
+    'No such file or directory (os error 2)',
+    'Not a directory (os error 20)',
+  ])('reports a missing file as not found: %s', async (reason) => {
+    const session = await new AmberSandboxClient({ apiKey: TEST_KEY }).create();
+    sdk.downloadBytes.mockRejectedValueOnce(
+      new sdk.AmberApiError(
+        422,
+        'copy_failed',
+        `amber-agent: ${ROOT}/missing.txt: ${reason}`,
+      ),
+    );
+
+    const missing = await session
+      .readFile({ path: 'missing.txt' })
+      .catch((error: unknown) => error);
+
+    expect(missing).toBeInstanceOf(SandboxWorkspaceReadNotFoundError);
+    expect((missing as Error).message).toContain('not found');
+  });
+
+  test('keeps sanitized SDK read errors without raw data and redacts other errors', async () => {
+    const session = await new AmberSandboxClient({ apiKey: TEST_KEY }).create();
+    sdk.downloadBytes.mockRejectedValueOnce(
+      new sdk.AmberApiError(
+        422,
+        'copy_failed',
+        'amber-agent: Permission denied (os error 13)',
+        { message: 'raw-data-sentinel' },
+      ),
+    );
+    sdk.downloadBytes.mockRejectedValueOnce(new Error('plain: secret-ish'));
+
+    const denied = await session
+      .readFile({ path: 'locked.txt' })
+      .catch((error: unknown) => error);
+    const other = await session
+      .readFile({ path: 'other.txt' })
+      .catch((error: unknown) => error);
+
+    expect(denied).toBeInstanceOf(SandboxProviderError);
+    expect(denied).not.toBeInstanceOf(SandboxWorkspaceReadNotFoundError);
+    expect((denied as Error).message).toContain('Permission denied');
+    expect(
+      JSON.stringify((denied as SandboxProviderError).details),
+    ).not.toContain('raw-data-sentinel');
+    expect((denied as Error).message).not.toContain('raw-data-sentinel');
+    expect(other).toBeInstanceOf(SandboxProviderError);
+    expect((other as Error).message).not.toContain('secret-ish');
+  });
+
+  test('checks that the box is running from the root directory', async () => {
+    const session = await new AmberSandboxClient({ apiKey: TEST_KEY }).create();
+
+    await expect(session.running()).resolves.toBe(true);
+
+    expect(sdk.exec).toHaveBeenLastCalledWith('true', { cwd: '/', env: {} });
   });
 
   test('runner cleanup deletes the box it created', async () => {
@@ -361,13 +495,53 @@ describe('AmberSandboxClient', () => {
     expect(sdk.close).toHaveBeenCalledOnce();
   });
 
-  test('closes the client when box creation fails', async () => {
-    sdk.create.mockRejectedValueOnce(new Error('placement failed'));
+  test('closes the client when box creation fails and redacts non-SDK errors', async () => {
+    sdk.create.mockRejectedValueOnce(new Error('placement failed: secret-ish'));
 
-    await expect(
-      new AmberSandboxClient({ apiKey: TEST_KEY }).create(),
-    ).rejects.toBeInstanceOf(SandboxProviderError);
+    const error = await new AmberSandboxClient({ apiKey: TEST_KEY })
+      .create()
+      .catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(SandboxProviderError);
+    expect((error as Error).message).not.toContain('secret-ish');
     expect(sdk.close).toHaveBeenCalledOnce();
+  });
+
+  test('reports SDK configuration errors with their message', async () => {
+    const configError = Object.assign(
+      new sdk.AmberError('allowHosts requires network: "trusted"'),
+      { name: 'AmberConfigError' },
+    );
+    sdk.create.mockRejectedValueOnce(configError);
+
+    const error = (await new AmberSandboxClient({ apiKey: TEST_KEY })
+      .create()
+      .catch((caught: unknown) => caught)) as SandboxProviderError;
+
+    expect(error).toBeInstanceOf(SandboxProviderError);
+    expect(error.message).toContain('allowHosts requires network: "trusted"');
+    expect(error.details).toMatchObject({ errorName: 'AmberConfigError' });
+  });
+
+  test('reports SDK create errors with their status and code but without raw data', async () => {
+    sdk.create.mockRejectedValueOnce(
+      new sdk.AmberApiError(401, 'unauthorized', 'the API key is not valid', {
+        message: 'raw-data-sentinel',
+      }),
+    );
+
+    const error = (await new AmberSandboxClient({ apiKey: TEST_KEY })
+      .create()
+      .catch((caught: unknown) => caught)) as SandboxProviderError;
+
+    expect(error).toBeInstanceOf(SandboxProviderError);
+    expect(error.message).toContain('[401 unauthorized]');
+    expect(error.details).toMatchObject({
+      status: 401,
+      errorCode: 'unauthorized',
+    });
+    expect(JSON.stringify(error.details)).not.toContain('raw-data-sentinel');
+    expect(error.message).not.toContain('raw-data-sentinel');
   });
 
   test('archives and restores the workspace with tar', async () => {
