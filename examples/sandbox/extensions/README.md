@@ -261,3 +261,28 @@ Run:
 ```bash
 pnpm -F sandbox start:daytona -- --stream
 ```
+
+## Amber
+
+Required environment variables:
+
+```bash
+export OPENAI_API_KEY=...
+export AMBER_API_KEY=...
+```
+
+Create an API key in the Amber console and export it in your shell before running the example. `AmberSandboxClient` reads only its `apiKey` option and `AMBER_API_KEY`. It does not read the key file that `amber login` writes, so a CLI login on its own is not enough.
+
+This example also needs the optional `@amber-sandbox/sdk` package installed where `@openai/agents-extensions` can import it.
+
+Amber runs commands as the non-root user `agent`, so the client puts the default workspace at `/home/agent/workspace`.
+
+Without a `network` option, a box has no public internet egress. `network: 'trusted'` allows Amber's curated set of AI providers, git forges and package registries, plus any `allowHosts`. `network: 'public'` allows open egress. A box keeps the network settings it was created with, so resuming a saved session reconnects to a box with its original settings. If that box is gone, the client creates a new box from the current options.
+
+Each box has a lease, which is one hour by default and can be changed with `--ttl-seconds`. The client deletes the box when the run ends. Commands have no time limit unless you set the `commandTimeoutMs` option on `AmberSandboxClient`, so a command that never exits holds the run until the lease ends, or indefinitely for a box without a lease.
+
+Run:
+
+```bash
+pnpm -F sandbox start:amber -- --stream
+```

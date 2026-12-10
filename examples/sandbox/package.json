@@ -23,6 +23,7 @@
     "start:sandbox-agent-capabilities": "node sandbox-agent-capabilities.ts",
     "start:sandbox-agent-with-tools": "node sandbox-agent-with-tools.ts",
     "start:sandbox-agents-as-tools": "node sandbox-agents-as-tools.ts",
+    "start:amber": "tsx extensions/amber-runner.ts",
     "start:blaxel": "tsx extensions/blaxel-runner.ts",
     "start:cloudflare": "tsx extensions/cloudflare-runner.ts",
     "start:daytona": "tsx extensions/daytona-runner.ts",

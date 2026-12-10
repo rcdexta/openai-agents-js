@@ -34,6 +34,11 @@
       "require": "./dist/ai-sdk-ui/index.js",
       "import": "./dist/ai-sdk-ui/index.mjs"
     },
+    "./sandbox/amber": {
+      "types": "./dist/sandbox/amber/index.d.ts",
+      "require": "./dist/sandbox/amber/index.js",
+      "import": "./dist/sandbox/amber/index.mjs"
+    },
     "./sandbox/blaxel": {
       "types": "./dist/sandbox/blaxel/index.d.ts",
       "require": "./dist/sandbox/blaxel/index.js",
@@ -138,6 +143,9 @@
   ],
   "typesVersions": {
     "*": {
+      "sandbox/amber": [
+        "dist/sandbox/amber/index.d.ts"
+      ],
       "sandbox/blaxel": [
         "dist/sandbox/blaxel/index.d.ts"
       ],

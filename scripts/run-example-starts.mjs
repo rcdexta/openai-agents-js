@@ -123,6 +123,8 @@ export const DEFAULT_AUTO_SKIP = [
   'connectors:start',
   // Approval-prompt example that still needs manual input.
   'mcp:start:hosted-mcp-on-approval',
+  // The optional @amber-sandbox/sdk peer is not installed in this workspace yet.
+  'sandbox:start:amber',
   // This remote worker can return an HTML provider restriction instead of the API response.
   'sandbox:start:cloudflare',
   // Temporarily disabled due to the credential issues.
