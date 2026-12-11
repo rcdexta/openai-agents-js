@@ -1,5 +1,14 @@
 # @openai/agents-core
 
+## 0.23.3
+
+### Patch Changes
+
+- 08907ec: fix(retries): Read retry delays and OpenAI retry advice from custom fetch implementations such as Undici (#2898).
+- 20ddcb8: fix(mcp): Renew expired Streamable HTTP sessions on the next request after pending calls finish. The SDK refreshes tool definitions before calling a tool and never replays the failed request (#2897).
+- 082b4f5: fix: Require rediscovery of changed callable-filtered MCP tool definitions after session renewal.
+- 0e60824: fix(openai): stop on non-streaming text Chat Completions responses with no choices and count failed requests across ESM and CommonJS (#2910).
+
 ## 0.23.2
 
 ### Patch Changes

@@ -1,5 +1,15 @@
 # @openai/agents-realtime
 
+## 0.23.3
+
+### Patch Changes
+
+- Updated dependencies [08907ec]
+- Updated dependencies [20ddcb8]
+- Updated dependencies [082b4f5]
+- Updated dependencies [0e60824]
+  - @openai/agents-core@0.23.3
+
 ## 0.23.2
 
 ### Patch Changes

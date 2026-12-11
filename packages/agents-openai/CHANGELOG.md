@@ -1,5 +1,17 @@
 # @openai/agents-openai
 
+## 0.23.3
+
+### Patch Changes
+
+- 08907ec: fix(retries): Read retry delays and OpenAI retry advice from custom fetch implementations such as Undici (#2898).
+- 0e60824: fix(openai): stop on non-streaming text Chat Completions responses with no choices and count failed requests across ESM and CommonJS (#2910).
+- Updated dependencies [08907ec]
+- Updated dependencies [20ddcb8]
+- Updated dependencies [082b4f5]
+- Updated dependencies [0e60824]
+  - @openai/agents-core@0.23.3
+
 ## 0.23.2
 
 ### Patch Changes
